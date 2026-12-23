@@ -11,6 +11,7 @@ const MIN_TURN_RADIUS := 22.0
 const KART_SHADER := preload("res://scripts/kart_sprite.gdshader")
 const KART_RECTS := {"kart_fox_rear": Rect2(4, 4, 697, 700), "kart_fox_drift": Rect2(4, 4, 962, 881), "kart_penguin_rear": Rect2(26, 4, 541, 818), "kart_robot_rear": Rect2(38, 6, 495, 724), "kart_bear_rear": Rect2(5, 5, 527, 689), "kart_cat_rear": Rect2(12, 4, 489, 673), "kart_frog_rear": Rect2(5, 5, 687, 692), "kart_rabbit_rear": Rect2(11, 5, 621, 810), "kart_owl_rear": Rect2(19, 9, 538, 781)}
 # 後輪上緣位置（車手圖高度比例）
+const VIEW_SCALE := 1.10 # 多角度圖的車身比例校正
 const WHEEL_TOP := {"fox": 0.62, "penguin": 0.77, "robot": 0.74, "bear": 0.72, "cat": 0.73, "frog": 0.65, "rabbit": 0.73, "owl": 0.74}
 const BRAKE_DECEL := 52.0 # 煞車減速度（放開油門的自然減速為 16.0）
 const CURB_W := 1.35
@@ -149,6 +150,12 @@ func load_textures() -> void:
 	]
 	for n in core:
 		tex[n] = load("res://assets/" + n + ".png")
+	# 多角度車手圖（斜後、側面、斜前、正面，車頭朝右）：有圖的車手才啟用
+	for rc in GameData.RACERS:
+		for v in range(1, 5):
+			var key := "kart_%s_v%d" % [rc["id"], v]
+			if ResourceLoader.exists("res://assets/" + key + ".png"):
+				tex[key] = load("res://assets/" + key + ".png")
 
 	tex["road_tex"] = load(track_cfg["road_tex"])
 	tex["ground_tex"] = load(track_cfg["ground_tex"])
@@ -1065,13 +1072,18 @@ func make_kart(rname: String) -> Dictionary:
 	aura.visible = false
 	root.add_child(aura)
 
-	return {"root": root, "sprite": s, "mat": kmat, "rear": rear, "drift_tex": _kart_tex("kart_fox_drift") if rname == "fox" else {}, "rig": rig, "flames": flames, "sparks": sparks, "shadow": sh, "bubble": bubble, "aura": aura, "h": h}
+	var views := []
+	if tex.has("kart_" + rname + "_v4"):
+		views.append(rear)
+		for v in range(1, 5):
+			views.append(_kart_tex("kart_%s_v%d" % [rname, v]))
+	return {"root": root, "sprite": s, "mat": kmat, "rear": rear, "views": views, "view": 0, "drift_tex": _kart_tex("kart_fox_drift") if rname == "fox" else {}, "rig": rig, "flames": flames, "sparks": sparks, "shadow": sh, "bubble": bubble, "aura": aura, "h": h}
 
 # 取得車手圖與去除透明邊後的範圍
 func _kart_tex(key: String) -> Dictionary:
 	var t: Texture2D = tex[key]
 	var full := Vector2(t.get_width(), t.get_height())
-	var u := Rect2(KART_RECTS[key])
+	var u: Rect2 = KART_RECTS.get(key, Rect2(Vector2.ZERO, full))
 	return {"tex": t, "rect": Vector4(u.position.x / full.x, u.position.y / full.y, u.size.x / full.x, u.size.y / full.y), "ratio": u.size.y / u.size.x, "px": u.size}
 
 func build_racers() -> void:
@@ -1433,7 +1445,7 @@ func update_racer(r: Dictionary, ctrl: Array, dt: float) -> void:
 
 	var ni := nearest_index(r["pos"], int(r["idx"]))
 	var lat := lateral_of(r["pos"], ni)
-	var limit := ROAD_HALF + CURB_W + SHOULDER - 0.9
+	var limit := ROAD_HALF + CURB_W + SHOULDER - 1.6
 	if abs(lat) > limit:
 		# 護欄：貼著滑過去並把車頭導回賽道，不再每格狂扣速度
 		r["pos"] = Vector2(r["pos"]) - normals[ni] * (lat - sign(lat) * limit)
@@ -1531,6 +1543,27 @@ func _spring(r: Dictionary, dt: float) -> void:
 	r["squash_v"] = float(r["squash_v"]) + (-float(r["squash"]) * 260.0 - float(r["squash_v"]) * 16.0) * dt
 	r["squash"] = clamp(float(r["squash"]) + float(r["squash_v"]) * dt, -0.16, 0.2)
 
+# 依「車頭方向」與「鏡頭看過去的方向」的夾角挑選角度：0 背面、1 斜後、2 側面、3 斜前、4 正面
+func _pick_view(r: Dictionary, dd: float, t01: float) -> void:
+	var kart: Dictionary = r["kart"]
+	var see := Vector2(r["pos"].x - cam_pos.x, r["pos"].y - cam_pos.z)
+	var rel := wrap_angle(float(r["heading"]) - atan2(see.x, see.y))
+	rel += dd * 0.42 + t01 * 0.10
+	if float(r["spin_timer"]) > 0.0:
+		# 被打中：原地轉兩圈
+		rel += (1.0 - float(r["spin_timer"]) / 1.15) * TAU * 2.0
+	rel = wrap_angle(rel)
+	var a: float = abs(rel)
+	var limits := [0.36, 1.13, 2.01, 2.79]
+	var cur: int = kart["view"]
+	var want := 0
+	for i in 4:
+		# 切換點留一點緩衝，避免在臨界角度閃來閃去
+		if a > float(limits[i]) + (-0.06 if cur > i else 0.06):
+			want = i + 1
+	kart["view"] = want
+	kart["view_left"] = rel > 0.0
+
 func animate_kart(r: Dictionary, dt: float) -> void:
 	var kart: Dictionary = r["kart"]
 	var spd := float(r["speed"])
@@ -1561,30 +1594,37 @@ func animate_kart(r: Dictionary, dt: float) -> void:
 	var jiggle := sin(ph) * (0.010 * v01 * rough + idle)
 	var sp: MeshInstance3D = kart["sprite"]
 	sp.position.y = hop_y + abs(sin(ph * 0.5 + 0.7)) * 0.05 * v01 * rough
-	var use_drift: bool = r["drift"] and not kart["drift_tex"].is_empty()
+	if not kart["views"].is_empty():
+		_pick_view(r, dd, t01)
+	var view: int = kart["view"]
+	var use_drift: bool = kart["views"].is_empty() and r["drift"] and not kart["drift_tex"].is_empty()
 	var info: Dictionary = kart["drift_tex"] if use_drift else kart["rear"]
 	var h: float = kart["h"]
 	if use_drift:
 		h *= info["px"].y / kart["rear"]["px"].y * 0.87
+	var side_view := view > 0
+	if side_view:
+		info = kart["views"][view]
+		h *= VIEW_SCALE
 	sp.scale = Vector3(h / info["ratio"], h, 1.0)
 	var m: ShaderMaterial = kart["mat"]
 	m.set_shader_parameter("tex", info["tex"])
 	m.set_shader_parameter("rect", info["rect"])
-	m.set_shader_parameter("wheels", 0.0 if use_drift else 1.0)
-	m.set_shader_parameter("flip", 1.0 if use_drift and dd > 0.0 else 0.0)
+	m.set_shader_parameter("wheels", 0.0 if use_drift or side_view else 1.0)
+	m.set_shader_parameter("flip", 1.0 if (use_drift and dd > 0.0) or (side_view and kart["view_left"]) else 0.0)
 	m.set_shader_parameter("spin", r["spin"])
-	m.set_shader_parameter("lean", 0.0 if use_drift else r["lean"])
+	m.set_shader_parameter("lean", 0.0 if use_drift else float(r["lean"]) * (0.5 if side_view else 1.0))
 	m.set_shader_parameter("roll", r["roll"])
-	m.set_shader_parameter("yaw", 0.0 if use_drift else r["yaw"])
+	m.set_shader_parameter("yaw", 0.0 if use_drift or side_view else r["yaw"])
 	m.set_shader_parameter("bob", jiggle * 1.6)
 	m.set_shader_parameter("squash", float(r["squash"]) + jiggle)
 	# 打滑：整台車左右甩
-	if float(r["spin_timer"]) > 0.0:
+	if float(r["spin_timer"]) > 0.0 and kart["views"].is_empty():
 		m.set_shader_parameter("yaw", sin(race_time * 16.0) * 0.9)
 		m.set_shader_parameter("roll", sin(race_time * 16.0) * 0.12)
 	kart["rig"].rotation.y = float(r["heading"])
 	# 氮氣火焰
-	var on: bool = float(r["boost"]) > 0.0 and spd > 4.0
+	var on: bool = float(r["boost"]) > 0.0 and spd > 4.0 and float(r["spin_timer"]) <= 0.0
 	for fl in kart["flames"]:
 		fl.visible = on
 		if on:
