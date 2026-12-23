@@ -1,0 +1,6 @@
+.godot/
+build/
+web_export/
+*.import
+*.tmp
+check.log

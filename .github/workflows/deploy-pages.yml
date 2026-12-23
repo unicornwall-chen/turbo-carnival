@@ -1,0 +1,91 @@
+# 推送到 main 分支後，自動用 Godot 匯出網頁版並發佈到 GitHub Pages
+name: 發佈網頁版到 GitHub Pages
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch: {}   # 也可以在 Actions 頁面手動按「Run workflow」
+
+permissions:
+  contents: read
+  pages: write
+  id-token: write
+
+concurrency:
+  group: pages
+  cancel-in-progress: true
+
+env:
+  GODOT_VERSION: "4.3"
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - name: 取得專案檔案
+        uses: actions/checkout@v4
+
+      - name: 取用上次下載的 Godot
+        id: godot
+        uses: actions/cache@v4
+        with:
+          path: ~/godot-kit
+          key: godot-web-${{ env.GODOT_VERSION }}
+
+      - name: 下載 Godot 與網頁匯出範本（斷線會自動重試）
+        if: steps.godot.outputs.cache-hit != 'true'
+        run: |
+          set -e
+          BASE="https://github.com/godotengine/godot/releases/download/${GODOT_VERSION}-stable"
+          GET="curl -fsSL --retry 6 --retry-all-errors --retry-delay 5"
+          mkdir -p ~/godot-kit
+          $GET -o godot.zip "$BASE/Godot_v${GODOT_VERSION}-stable_linux.x86_64.zip"
+          unzip -q godot.zip
+          mv "Godot_v${GODOT_VERSION}-stable_linux.x86_64" ~/godot-kit/godot
+          $GET -o templates.tpz "$BASE/Godot_v${GODOT_VERSION}-stable_export_templates.tpz"
+          unzip -q -j templates.tpz "templates/web_nothreads_release.zip" "templates/web_nothreads_debug.zip" "templates/version.txt" -d ~/godot-kit/templates
+          rm -f templates.tpz godot.zip
+
+      - name: 安裝 Godot
+        run: |
+          set -e
+          cp ~/godot-kit/godot ./godot
+          TPL_DIR="$HOME/.local/share/godot/export_templates/$(cat ~/godot-kit/templates/version.txt)"
+          mkdir -p "$TPL_DIR"
+          cp ~/godot-kit/templates/* "$TPL_DIR/"
+
+      - name: 匯入資源並匯出網頁版
+        run: |
+          set -e
+          mkdir -p build/web
+          touch build/.gdignore
+          ./godot --headless --path . --import || true
+          # 實際啟動一次，程式有錯就停止發佈（不會把壞掉的版本放上網站）
+          ./godot --headless --path . --quit-after 400 > check.log 2>&1 || true
+          ./godot --headless --path . --quit-after 400 -- --track=candy_town >> check.log 2>&1 || true
+          cat check.log
+          if grep -E "SCRIPT ERROR|Parse Error|Failed to load script" check.log; then
+            echo "::error::Godot 回報程式錯誤，停止發佈"; exit 1
+          fi
+          ./godot --headless --path . --export-release "Web" build/web/index.html
+          test -f build/web/index.html
+          touch build/web/.nojekyll
+          # 手機會快取舊檔：每次發佈給遊戲包一個新網址
+          sed -i "s/\"executable\":\"index\"/\"executable\":\"index\",\"mainPack\":\"index.pck?v=${GITHUB_SHA::8}\"/" build/web/index.html
+          ls -la build/web
+
+      - name: 上傳網頁檔案
+        uses: actions/upload-pages-artifact@v3
+        with:
+          path: build/web
+
+  deploy:
+    needs: build
+    runs-on: ubuntu-latest
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    steps:
+      - name: 發佈到 GitHub Pages
+        id: deployment
+        uses: actions/deploy-pages@v4
