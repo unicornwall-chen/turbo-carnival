@@ -14,7 +14,7 @@ signal player_left(slot: int, pname: String, racer: String)
 signal results_received(rows: Array)
 signal host_lost()
 
-const VERSION := 2
+const VERSION := 3
 const MAX_HUMANS := 4
 const LOAD_TIMEOUT := 20.0
 const CODE_CHARS := "ABCDEFGHJKLMNPQRSTUVWXYZ23456789"

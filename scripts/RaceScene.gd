@@ -3,7 +3,15 @@ extends Node
 signal race_finished(results: Array)
 signal exit_requested()
 
-const ROAD_HALF := 7.6
+const ROAD_HALF := 10.0
+const SHOULDER := 2.2        # 路緣外可以壓過去的緩衝帶，會減速但不會卡住
+const BASE_SPEED := 36.0
+const REVERSE_SPEED := 12.0
+const MIN_TURN_RADIUS := 22.0
+const KART_SHADER := preload("res://scripts/kart_sprite.gdshader")
+const KART_RECTS := {"kart_fox_rear": Rect2(4, 4, 697, 700), "kart_fox_drift": Rect2(4, 4, 962, 881), "kart_penguin_rear": Rect2(26, 4, 541, 818), "kart_robot_rear": Rect2(38, 6, 495, 724), "kart_bear_rear": Rect2(5, 5, 527, 689), "kart_cat_rear": Rect2(12, 4, 489, 673), "kart_frog_rear": Rect2(5, 5, 687, 692), "kart_rabbit_rear": Rect2(11, 5, 621, 810), "kart_owl_rear": Rect2(19, 9, 538, 781)}
+# 後輪上緣位置（車手圖高度比例）
+const WHEEL_TOP := {"fox": 0.62, "penguin": 0.77, "robot": 0.74, "bear": 0.72, "cat": 0.73, "frog": 0.65, "rabbit": 0.73, "owl": 0.74}
 const BRAKE_DECEL := 52.0 # 煞車減速度（放開油門的自然減速為 16.0）
 const CURB_W := 1.35
 
@@ -41,6 +49,7 @@ var key_gas := false
 var key_drift := false
 var key_brake := false
 var key_item := false
+var key_reverse := false
 var item_btn_held := false
 var item_just_pressed := false
 
@@ -59,6 +68,13 @@ var banner_color := Color(1.0, 0.92, 0.25)
 var cam_yaw := 0.0
 var cam_pos := Vector3.ZERO
 var cam_side := 0.0
+var cam_shake := 0.0
+var cam_fov := 60.0
+var boost_pads := []         # {pos, idx, dir}
+var skid_mm: MultiMesh
+var skid_i := 0
+var speed_lines: ColorRect
+var lbl_speed: Label
 
 # HUD
 var hud: CanvasLayer
@@ -109,7 +125,7 @@ func _ready() -> void:
 	build_racers()
 	build_hud()
 	update_camera(0.016, true)
-	AudioManager.play_bgm("bgm_race")
+	AudioManager.play_bgm("bgm_race2" if track_cfg.get("cup", "") == "wonder_cup" else "bgm_race")
 
 	if online:
 		waiting_go = true
@@ -191,7 +207,7 @@ func build_track() -> void:
 		else:
 			travelled += L
 			i2 += 1
-	center = pts
+	center = _soften_corners(pts)
 	n_pts = center.size()
 	cum.resize(n_pts)
 	elev.resize(n_pts)
@@ -209,6 +225,25 @@ func build_track() -> void:
 		var t := (center[(i + 1) % n_pts] - center[(i - 1 + n_pts) % n_pts]).normalized()
 		tangents.append(t)
 		normals.append(Vector2(-t.y, t.x))
+
+# 把過急的彎修順：反覆平滑到最小轉彎半徑足夠為止
+func _soften_corners(p: PackedVector2Array) -> PackedVector2Array:
+	var n := p.size()
+	for pass_i in 60:
+		var min_r := 1e9
+		for i in n:
+			var a := p[(i - 4 + n) % n]; var b := p[i]; var c := p[(i + 4) % n]
+			var area: float = abs((b - a).cross(c - a)) * 0.5
+			if area > 0.0001:
+				min_r = min(min_r, a.distance_to(b) * b.distance_to(c) * a.distance_to(c) / (4.0 * area))
+		if min_r >= MIN_TURN_RADIUS:
+			break
+		for _k in 12:
+			var q := PackedVector2Array(); q.resize(n)
+			for i in n:
+				q[i] = p[i] * 0.5 + (p[(i - 1 + n) % n] + p[(i + 1) % n]) * 0.25
+			p = q
+	return p
 
 func nearest_index(p: Vector2, hint: int = -1) -> int:
 	var best_i := 0
@@ -246,7 +281,7 @@ func mat_tex(t: Texture2D, unshaded := true) -> StandardMaterial3D:
 	m.albedo_texture = t
 	if unshaded:
 		m.shading_mode = BaseMaterial3D.SHADING_MODE_UNSHADED
-	m.texture_filter = BaseMaterial3D.TEXTURE_FILTER_LINEAR_WITH_MIPMAPS
+	m.texture_filter = BaseMaterial3D.TEXTURE_FILTER_LINEAR_WITH_MIPMAPS_ANISOTROPIC
 	return m
 
 func build_world() -> void:
@@ -289,6 +324,8 @@ func build_world() -> void:
 
 	build_road()
 	build_bridges()
+	build_motion_cues()
+	build_boost_pads()
 	build_props()
 	if GameData.mode != "time_trial":
 		build_items()
@@ -304,7 +341,7 @@ func build_world() -> void:
 
 func build_backdrop() -> void:
 	var R := 650.0
-	var H := 920.0
+	var H := 2600.0
 	var cm := CylinderMesh.new()
 	cm.top_radius = R
 	cm.bottom_radius = R
@@ -328,7 +365,7 @@ void vertex() {
 	vy = VERTEX.y;
 }
 void fragment() {
-	float u = fract(muv.x * 2.0 + 0.12);
+	float u = muv.x * 2.0 + 0.12;
 	float el = atan(vy, 650.0);
 	float v = clamp(0.525 - el * 1.15, 0.002, 0.998);
 	vec3 col = texture(pano, vec2(u, v)).rgb;
@@ -488,6 +525,10 @@ func build_road() -> void:
 			var p2 := c1 - n1 * 0.16; var p3 := c1 + n1 * 0.16
 			for v in [Vector3(p0.x,y0,p0.y), Vector3(p1.x,y0,p1.y), Vector3(p2.x,y1,p2.y), Vector3(p1.x,y0,p1.y), Vector3(p3.x,y1,p3.y), Vector3(p2.x,y1,p2.y)]:
 				sl.add_vertex(v)
+	# 路邊短橫線：高速時往後飛掠，速度感最明顯
+	for i in range(0, n_pts, 3):
+		for side_v in [1.0, -1.0]:
+			_road_quad(sl, i, side_v * (ROAD_HALF - 1.55), 0.75, 0.32)
 	var lines_mi := MeshInstance3D.new()
 	lines_mi.mesh = sl.commit()
 	var lm := StandardMaterial3D.new()
@@ -527,6 +568,153 @@ func build_road() -> void:
 	sf_mi.material_override = sfm
 	world.add_child(sf_mi)
 
+func _road_quad(st: SurfaceTool, i: int, lat: float, hw: float, hl: float) -> void:
+	var c := center[i] + normals[i] * lat
+	var n := normals[i] * hw; var t := tangents[i] * hl; var y := elev[i] + 0.035
+	var a := c - n - t; var b := c + n - t; var d := c - n + t; var e := c + n + t
+	for v in [a, b, d, b, e, d]:
+		st.add_vertex(Vector3(v.x, y, v.y))
+
+func _multi(mesh: Mesh, mat: Material, xf: Array, cols: Array) -> MultiMeshInstance3D:
+	var mm := MultiMesh.new()
+	mm.transform_format = MultiMesh.TRANSFORM_3D
+	mm.use_colors = not cols.is_empty()
+	mm.mesh = mesh
+	mm.instance_count = xf.size()
+	for i in xf.size():
+		mm.set_instance_transform(i, xf[i])
+		if not cols.is_empty():
+			mm.set_instance_color(i, cols[i])
+	var mi := MultiMeshInstance3D.new()
+	mi.multimesh = mm
+	mi.material_override = mat
+	mi.cast_shadow = GeometryInstance3D.SHADOW_CASTING_SETTING_OFF
+	world.add_child(mi)
+	return mi
+
+func signed_curve(i: int) -> float:
+	# 正值＝左彎；數值為 1/半徑
+	var a := tangents[(i - 4 + n_pts) % n_pts]; var b := tangents[(i + 4) % n_pts]
+	return wrap_angle(atan2(b.x, b.y) - atan2(a.x, a.y)) / (8.0 * track_len / float(n_pts))
+
+func build_motion_cues() -> void:
+	# 1. 路旁彩柱：近距離等間隔掠過
+	var pole := CapsuleMesh.new(); pole.radius = 0.24; pole.height = 1.5; pole.radial_segments = 10; pole.rings = 3
+	var pm := StandardMaterial3D.new(); pm.vertex_color_use_as_albedo = true; pm.roughness = 0.6
+	var xf := []; var cols := []
+	var edge := ROAD_HALF + CURB_W + SHOULDER + 0.15
+	for i in range(0, n_pts, 4):
+		for side in [1.0, -1.0]:
+			var p: Vector2 = center[i] + normals[i] * side * edge
+			xf.append(Transform3D(Basis(), Vector3(p.x, elev[i] + 0.55, p.y)))
+			cols.append(track_cfg["curb_a"] if (i / 4) % 2 == 0 else track_cfg["curb_b"])
+	_multi(pole, pm, xf, cols)
+
+	# 2. 彎道外側的方向箭頭牌
+	var sh := Shader.new()
+	sh.code = """
+shader_type spatial;
+render_mode unshaded, cull_disabled;
+uniform vec4 back : source_color; uniform vec4 fore : source_color;
+varying float dir;
+void vertex() { dir = COLOR.r > 0.5 ? 1.0 : -1.0; }
+void fragment() {
+	float x = (UV.x - 0.5) * dir;
+	float v = fract(x * 2.0 - abs(UV.y - 0.5) * 0.9 - TIME * 1.4);
+	vec2 e = min(UV, 1.0 - UV);
+	vec3 c = mix(back.rgb, fore.rgb, smoothstep(0.42, 0.48, v) * (1.0 - smoothstep(0.92, 0.98, v)));
+	ALBEDO = mix(vec3(1.0), c, step(0.05, min(e.x * 2.2, e.y)));
+}
+"""
+	var sm := ShaderMaterial.new(); sm.shader = sh
+	sm.set_shader_parameter("back", Color(0.15, 0.13, 0.22)); sm.set_shader_parameter("fore", Color(1.0, 0.80, 0.16))
+	var board := QuadMesh.new(); board.size = Vector2(3.4, 1.5)
+	xf = []; cols = []
+	for i in range(0, n_pts, 7):
+		var k := signed_curve(i)
+		if abs(k) < 1.0 / 48.0: continue
+		var out: float = -sign(k)
+		var left := Vector2(-tangents[i].y, tangents[i].x)
+		# normals 與車手左側的關係由切線決定，直接用左向量放到彎外側
+		var lv := Vector2(tangents[i].y, -tangents[i].x)
+		var p: Vector2 = center[i] + lv * out * (edge + 0.9)
+		var back := -tangents[i]
+		var bas := Basis.looking_at(Vector3(-back.x, 0, -back.y), Vector3.UP)
+		xf.append(Transform3D(bas, Vector3(p.x, elev[i] + 1.95, p.y)))
+		cols.append(Color(0, 0, 0) if k > 0.0 else Color(1, 0, 0))
+	if not xf.is_empty():
+		_multi(board, sm, xf, cols)
+
+	# 3. 起點拱門
+	var c0 := center[3]; var t0 := tangents[3]
+	var gate := Node3D.new()
+	gate.position = Vector3(c0.x, elev[3], c0.y)
+	gate.rotation.y = atan2(t0.x, t0.y)
+	world.add_child(gate)
+	var ga := StandardMaterial3D.new(); ga.albedo_color = Color(track_cfg["accent"]); ga.roughness = 0.5
+	var gb := StandardMaterial3D.new(); gb.albedo_color = Color(1.0, 0.97, 0.90); gb.roughness = 0.6
+	for sx in [-1.0, 1.0]:
+		for k in 5:
+			var seg := MeshInstance3D.new()
+			var cy := CylinderMesh.new(); cy.top_radius = 0.75; cy.bottom_radius = 0.75; cy.height = 1.7
+			seg.mesh = cy; seg.material_override = ga if k % 2 == 0 else gb
+			seg.position = Vector3(sx * (edge + 0.9), 0.85 + k * 1.7, 0)
+			gate.add_child(seg)
+	var beam := MeshInstance3D.new()
+	var bm := BoxMesh.new(); bm.size = Vector3((edge + 0.9) * 2.0 + 2.4, 2.5, 0.9)
+	beam.mesh = bm; beam.material_override = ga; beam.position = Vector3(0, 8.7, 0)
+	gate.add_child(beam)
+	var gl := Label3D.new()
+	gl.text = "渦輪嘉年華"; gl.font = font_bold; gl.font_size = 150; gl.outline_size = 30; gl.pixel_size = 0.0125
+	gl.outline_modulate = Color(0.28, 0.12, 0.22)
+	gl.position = Vector3(0, 8.7, -0.55); gl.rotation.y = PI
+	gate.add_child(gl)
+
+	# 4. 甩尾胎痕（循環使用的小方塊）
+	var sq := PlaneMesh.new(); sq.size = Vector2(0.38, 1.1)
+	var skm := StandardMaterial3D.new()
+	skm.albedo_color = Color(0.10, 0.07, 0.09, 0.42); skm.transparency = BaseMaterial3D.TRANSPARENCY_ALPHA
+	skm.shading_mode = BaseMaterial3D.SHADING_MODE_UNSHADED
+	xf = []
+	for i in 360: xf.append(Transform3D(Basis().scaled(Vector3.ONE * 0.001), Vector3(0, -50, 0)))
+	var smi := _multi(sq, skm, xf, [])
+	smi.custom_aabb = AABB(Vector3(-400, -60, -400), Vector3(800, 120, 800))
+	skid_mm = smi.multimesh
+
+func build_boost_pads() -> void:
+	var sh := Shader.new()
+	sh.code = """
+shader_type spatial;
+render_mode unshaded, cull_disabled;
+void fragment() {
+	float v = fract(UV.y * 2.6 + abs(UV.x - 0.5) * 1.5 + TIME * 2.2);
+	vec3 a = vec3(1.0, 0.34, 0.06), b = vec3(1.0, 0.90, 0.22);
+	vec2 e = min(UV, 1.0 - UV);
+	ALBEDO = mix(vec3(1.0), mix(a, b, smoothstep(0.45, 0.55, v)), step(0.035, min(e.x, e.y * 1.6)));
+}
+"""
+	var m := ShaderMaterial.new(); m.shader = sh
+	var k := 0
+	for frac in [0.105, 0.30, 0.445, 0.70, 0.84]:
+		var idx := int(frac * n_pts)
+		# 只放在接近直線的地方
+		for off in 24:
+			if abs(signed_curve((idx + off) % n_pts)) < 1.0 / 70.0:
+				idx = (idx + off) % n_pts
+				break
+		var lat := 4.6 if k % 2 == 0 else -4.6
+		k += 1
+		var st := SurfaceTool.new(); st.begin(Mesh.PRIMITIVE_TRIANGLES)
+		for q in 5:
+			for c in [[0, 0], [1, 0], [0, 1], [1, 0], [1, 1], [0, 1]]:
+				var j: int = (idx + q + int(c[1])) % n_pts
+				var p: Vector2 = center[j] + normals[j] * (lat + (float(c[0]) - 0.5) * 5.0)
+				st.set_uv(Vector2(float(c[0]), 1.0 - (q + float(c[1])) / 5.0))
+				st.add_vertex(Vector3(p.x, elev[j] + 0.05, p.y))
+		var mi := MeshInstance3D.new(); mi.mesh = st.commit(); mi.material_override = m
+		world.add_child(mi)
+		boost_pads.append({"idx": idx, "lat": lat})
+
 func build_bridges() -> void:
 	var mat_a := StandardMaterial3D.new()
 	mat_a.albedo_color = track_cfg["bridge_a"]; mat_a.roughness = 0.38
@@ -544,7 +732,7 @@ func build_bridges() -> void:
 		br.position = Vector3(c.x, y, c.y)
 		br.rotation.y = atan2(t.x, t.y)
 		world.add_child(br)
-		var span := ROAD_HALF + CURB_W + 7.6
+		var span := ROAD_HALF + CURB_W + SHOULDER + 6.4
 		var segs := 28
 		for s_i in segs:
 			var u0 := -1.0 + 2.0 * float(s_i) / float(segs)
@@ -632,7 +820,7 @@ func build_props() -> void:
 				for bi in bridge_idxs:
 					if abs(i - bi) < 4: nb = true
 				if not nb:
-					var dist := ROAD_HALF + CURB_W + rng.randf_range(0.55, 2.35)
+					var dist := ROAD_HALF + CURB_W + SHOULDER + rng.randf_range(0.55, 2.35)
 					var p: Vector2 = center[i] + normals[i] * side * dist
 					var use_c := rng.randf() < 0.22
 					var gname: String = "prop_gumdrops" if use_c else single_gums[rng.randi() % single_gums.size()]
@@ -655,10 +843,10 @@ func build_props() -> void:
 				var kind: Array = pool[rng.randi() % pool.size()]
 				var kname: String = kind[0]
 				var is_big: bool = kname.begins_with("prop_house") or kname.begins_with("prop_cone") or kname == "prop_tower" or kname == "prop_gumdrop_hill"
-				var dist := ROAD_HALF + CURB_W + (rng.randf_range(5.2, 9.2) if is_big else rng.randf_range(3.2, 6.8))
+				var dist := ROAD_HALF + CURB_W + SHOULDER + (rng.randf_range(5.2, 9.2) if is_big else rng.randf_range(3.2, 6.8))
 				var j := (i + rng.randi_range(-1, 1) + n_pts) % n_pts
 				var p: Vector2 = center[j] + normals[j] * side * dist
-				if p.distance_to(center[nearest_index(p, j)]) < ROAD_HALF + CURB_W + 2.6: continue
+				if p.distance_to(center[nearest_index(p, j)]) < ROAD_HALF + CURB_W + SHOULDER + 2.6: continue
 				var h_val: float = kind[1] * rng.randf_range(0.88, 1.18)
 				var s := make_sprite(tex[kname], h_val)
 				s.position = Vector3(p.x, elev[j] + h_val * 0.47 - 0.25, p.y)
@@ -673,9 +861,9 @@ func build_props() -> void:
 			var side := -1.0 if k % 2 == 0 else 1.0
 			var fpool: Array = far_left if side < 0.0 else far_right
 			var kname: String = fpool[k % fpool.size()]
-			var dist := rng.randf_range(16.5, 42.0)
+			var dist := rng.randf_range(20.5, 46.0)
 			var p: Vector2 = center[j] + normals[j] * side * dist
-			if p.distance_to(center[nearest_index(p)]) < ROAD_HALF + 11.5: continue
+			if p.distance_to(center[nearest_index(p)]) < ROAD_HALF + 14.0: continue
 			var h_val := rng.randf_range(14.5, 22.0)
 			var s := make_sprite(tex[kname], h_val)
 			s.position = Vector3(p.x, max(0.0, elev[j] - 0.5) + h_val * 0.47 - 0.3, p.y)
@@ -696,9 +884,9 @@ func build_props() -> void:
 				for bi in bridge_idxs:
 					if abs(i - bi) < 4: nb = true
 				if not nb:
-					var dist := ROAD_HALF + CURB_W + rng.randf_range(1.2, 3.0)
+					var dist := ROAD_HALF + CURB_W + SHOULDER + rng.randf_range(1.2, 3.0)
 					var p: Vector2 = center[i] + normals[i] * side * dist
-					if p.distance_to(center[nearest_index(p, i)]) >= ROAD_HALF + CURB_W + 0.8:
+					if p.distance_to(center[nearest_index(p, i)]) >= ROAD_HALF + CURB_W + SHOULDER + 0.8:
 						var pe: Array = accent_entry if rng.randf() < 0.6 else tprops[rng.randi() % tprops.size()]
 						var h_val: float = float(pe[1]) * rng.randf_range(0.45, 0.72)
 						var s := make_sprite(tex[pe[0]], h_val)
@@ -717,10 +905,10 @@ func build_props() -> void:
 					if abs(i - bi) < 5: nb = true
 				if nb: continue
 				var pe: Array = tprops[rng.randi() % tprops.size()]
-				var dist := ROAD_HALF + CURB_W + rng.randf_range(4.8, 9.6)
+				var dist := ROAD_HALF + CURB_W + SHOULDER + rng.randf_range(4.8, 9.6)
 				var j := (i + rng.randi_range(-1, 1) + n_pts) % n_pts
 				var p: Vector2 = center[j] + normals[j] * side * dist
-				if p.distance_to(center[nearest_index(p, j)]) < ROAD_HALF + CURB_W + 2.8: continue
+				if p.distance_to(center[nearest_index(p, j)]) < ROAD_HALF + CURB_W + SHOULDER + 2.8: continue
 				var h_val: float = float(pe[1]) * rng.randf_range(0.85, 1.18)
 				var s := make_sprite(tex[pe[0]], h_val)
 				s.position = Vector3(p.x, elev[j] + h_val * 0.47 - 0.25, p.y)
@@ -733,9 +921,9 @@ func build_props() -> void:
 			var j := int(float(k) / 72.0 * n_pts) % n_pts
 			var side := -1.0 if k % 2 == 0 else 1.0
 			var pe: Array = tprops[k % tprops.size()]
-			var dist := rng.randf_range(16.5, 42.0)
+			var dist := rng.randf_range(20.5, 46.0)
 			var p: Vector2 = center[j] + normals[j] * side * dist
-			if p.distance_to(center[nearest_index(p)]) < ROAD_HALF + 11.5: continue
+			if p.distance_to(center[nearest_index(p)]) < ROAD_HALF + 14.0: continue
 			var h_val: float = float(pe[1]) * rng.randf_range(1.25, 1.75)
 			var s := make_sprite(tex[pe[0]], h_val)
 			s.position = Vector3(p.x, max(0.0, elev[j] - 0.5) + h_val * 0.47 - 0.3, p.y)
@@ -752,7 +940,7 @@ func hide_near_camera() -> void:
 		var dist := rel.length()
 		var ahead := rel.dot(fwd)
 		var min_d := 8.5 if pr["big"] else 4.2
-		n.visible = not (ahead > -1.0 and dist < min_d)
+		n.visible = not (ahead > -1.0 and dist < min_d) and ahead > -12.0 and (pr["big"] or dist < 130.0)
 
 func build_items() -> void:
 	var outer_mesh := BoxMesh.new(); outer_mesh.size = Vector3(1.38, 1.38, 1.38)
@@ -778,7 +966,7 @@ func build_items() -> void:
 	for frac in [0.07, 0.14, 0.25, 0.38, 0.51, 0.64, 0.78, 0.90]:
 		var base_idx := int(frac * n_pts) % n_pts
 		var y := elev[base_idx]
-		for lat in [-5.0, -2.5, 0.0, 2.5, 5.0]:
+		for lat in [-6.8, -3.4, 0.0, 3.4, 6.8]:
 			var p: Vector2 = center[base_idx] + normals[base_idx] * lat
 			var holder := Node3D.new()
 			holder.position = Vector3(p.x, y + 2.15, p.y)
@@ -795,7 +983,7 @@ func make_kart(rname: String) -> Dictionary:
 	var root := Node3D.new()
 	world.add_child(root)
 	var sh := MeshInstance3D.new()
-	var q := QuadMesh.new(); q.size = Vector2(3.6, 2.8)
+	var q := QuadMesh.new(); q.size = Vector2(4.7, 3.4)
 	sh.mesh = q
 	var sm := StandardMaterial3D.new()
 	sm.albedo_texture = tex["blob_shadow"]
@@ -806,29 +994,67 @@ func make_kart(rname: String) -> Dictionary:
 	sh.position = Vector3(0, 0.04, 0)
 	root.add_child(sh)
 
-	var h: float = 3.15 if rname == "fox" else 2.95
-	var s := make_sprite(tex["kart_" + rname + "_rear"], h)
-	s.alpha_cut = SpriteBase3D.ALPHA_CUT_DISABLED
-	s.billboard = BaseMaterial3D.BILLBOARD_FIXED_Y
-	s.position = Vector3(0, h * 0.48 - 0.06, 0)
+	var rear := _kart_tex("kart_" + rname + "_rear")
+	# 以車寬為準，八台車看起來才一樣大
+	var h: float = clamp(3.45 * rear["ratio"], 3.3, 4.25)
+	var s := MeshInstance3D.new()
+	var qm := QuadMesh.new()
+	qm.size = Vector2.ONE * 1.32
+	qm.center_offset = Vector3(0, 0.5, 0)
+	s.mesh = qm
+	var kmat := ShaderMaterial.new()
+	kmat.shader = KART_SHADER
+	kmat.set_shader_parameter("wheel_top", WHEEL_TOP.get(rname, 0.72))
+	s.material_override = kmat
+	s.extra_cull_margin = 3.0
 	root.add_child(s)
+
+	# 跟著車頭方向轉的特效：排氣火焰、甩尾火花
+	var rig := Node3D.new()
+	root.add_child(rig)
+	var flames := []
+	var fm := StandardMaterial3D.new()
+	fm.albedo_color = Color(1.0, 0.50, 0.10, 0.88); fm.transparency = BaseMaterial3D.TRANSPARENCY_ALPHA
+	fm.shading_mode = BaseMaterial3D.SHADING_MODE_UNSHADED
+	for fx in [-0.52, 0.52]:
+		var fl := MeshInstance3D.new()
+		var cone := CylinderMesh.new(); cone.top_radius = 0.0; cone.bottom_radius = 0.17; cone.height = 0.95; cone.radial_segments = 10
+		fl.mesh = cone; fl.material_override = fm
+		fl.position = Vector3(fx, 0.55, -1.0); fl.rotation.x = -PI / 2.0 + 0.10
+		fl.visible = false
+		rig.add_child(fl); flames.append(fl)
+	var sparks := []
+	for fx in [-1.35, 1.35]:
+		var cp := CPUParticles3D.new()
+		var sq := QuadMesh.new(); sq.size = Vector2(0.13, 0.34)
+		var spm := StandardMaterial3D.new()
+		spm.shading_mode = BaseMaterial3D.SHADING_MODE_UNSHADED; spm.vertex_color_use_as_albedo = true
+		spm.billboard_mode = BaseMaterial3D.BILLBOARD_PARTICLES; spm.blend_mode = BaseMaterial3D.BLEND_MODE_ADD
+		spm.transparency = BaseMaterial3D.TRANSPARENCY_ALPHA
+		sq.material = spm
+		cp.mesh = sq; cp.amount = 16; cp.lifetime = 0.32; cp.local_coords = false; cp.emitting = false
+		cp.direction = Vector3(signf(fx) * 0.6, 0.9, -1.0); cp.spread = 24.0
+		cp.initial_velocity_min = 5.0; cp.initial_velocity_max = 9.0; cp.gravity = Vector3(0, -16, 0)
+		cp.scale_amount_min = 0.6; cp.scale_amount_max = 1.4
+		cp.position = Vector3(fx, 0.18, -0.9)
+		rig.add_child(cp); sparks.append(cp)
 
 	# Bubble shield mesh (hidden until active)
 	var bubble := MeshInstance3D.new()
-	var bsm := SphereMesh.new(); bsm.radius = 2.0; bsm.height = 3.8
+	var bsm := SphereMesh.new(); bsm.radius = 2.5; bsm.height = 4.8
 	bubble.mesh = bsm
 	var bmat := StandardMaterial3D.new()
 	bmat.albedo_color = Color(0.45, 0.90, 1.0, 0.36)
 	bmat.transparency = BaseMaterial3D.TRANSPARENCY_ALPHA
 	bmat.emission_enabled = true; bmat.emission = Color(0.4, 0.88, 1.0); bmat.emission_energy_multiplier = 0.65
 	bubble.material_override = bmat
-	bubble.position = Vector3(0, 1.5, 0)
+	bubble.position = Vector3(0, 1.9, 0)
 	bubble.visible = false
 	root.add_child(bubble)
 
 	# Star golden aura mesh (hidden until active)
 	var aura := MeshInstance3D.new()
-	var asm := TorusMesh.new(); asm.inner_radius = 1.6; asm.outer_radius = 2.1
+	var asm := TorusMesh.new(); asm.inner_radius = 1.45; asm.outer_radius = 1.62
 	aura.mesh = asm
 	var amat := StandardMaterial3D.new()
 	amat.albedo_color = Color(1.0, 0.86, 0.16, 0.82)
@@ -839,7 +1065,14 @@ func make_kart(rname: String) -> Dictionary:
 	aura.visible = false
 	root.add_child(aura)
 
-	return {"root": root, "sprite": s, "shadow": sh, "bubble": bubble, "aura": aura, "h": h}
+	return {"root": root, "sprite": s, "mat": kmat, "rear": rear, "drift_tex": _kart_tex("kart_fox_drift") if rname == "fox" else {}, "rig": rig, "flames": flames, "sparks": sparks, "shadow": sh, "bubble": bubble, "aura": aura, "h": h}
+
+# 取得車手圖與去除透明邊後的範圍
+func _kart_tex(key: String) -> Dictionary:
+	var t: Texture2D = tex[key]
+	var full := Vector2(t.get_width(), t.get_height())
+	var u := Rect2(KART_RECTS[key])
+	return {"tex": t, "rect": Vector4(u.position.x / full.x, u.position.y / full.y, u.size.x / full.x, u.size.y / full.y), "ratio": u.size.y / u.size.x, "px": u.size}
 
 func build_racers() -> void:
 	racers.clear()
@@ -861,8 +1094,8 @@ func build_racers() -> void:
 
 	var base_skill: float = float(diff_cfg.get("ai_skill", 0.96))
 	var grid_offsets := [
-		[34.0, -2.6], [29.5, 2.6], [25.0, -2.6], [20.5, 2.6],
-		[16.0, -2.6], [11.5, 2.6], [7.0, -2.6], [2.5, 0.0],
+		[38.0, -3.6], [33.0, 3.6], [28.0, -3.6], [23.0, 3.6],
+		[18.0, -3.6], [13.0, 3.6], [8.0, -3.6], [3.0, 3.6],
 	]
 	if GameData.mode == "time_trial":
 		grid_offsets = [[2.5, 0.0]]
@@ -914,7 +1147,10 @@ func build_racers() -> void:
 			"roulette_timer": 0.0,
 			"ai_use_cd": randf_range(1.5, 4.0),
 			"puff_t": 0.0,
-			"ai_lat": lat,
+			"ai_lat": randf_range(-4.8, 4.8),
+			"steer_s": 0.0, "wall_cd": 0.0, "pad_cd": 0.0, "drift_wait": 0.0,
+			"spin": 0.0, "lean": 0.0, "roll": 0.0, "yaw": 0.0, "hop": 0.0, "squash": 0.0, "squash_v": 0.0,
+			"prev_head": ang, "prev_drift": false, "skid_d": 0.0, "ph": randf() * TAU,
 			"ai_skill": sk,
 			"finished": false,
 			"finish_time": 0.0,
@@ -940,7 +1176,7 @@ func add_name_tag(r: Dictionary) -> void:
 	tag.modulate = Color(1.0, 0.92, 0.42)
 	tag.outline_modulate = Color(0.24, 0.12, 0.20)
 	tag.billboard = BaseMaterial3D.BILLBOARD_ENABLED
-	tag.position = Vector3(0, 3.7, 0)
+	tag.position = Vector3(0, 4.7, 0)
 	r["kart"]["root"].add_child(tag)
 	r["kart"]["tag"] = tag
 
@@ -954,6 +1190,9 @@ func player_input() -> Array:
 	var gas: bool = key_gas or touch_ids.values().has("gas")
 	var drift: bool = key_drift or touch_ids.values().has("drift")
 	var brake: bool = key_brake or touch_ids.values().has("brake")
+	var rev: bool = key_reverse or touch_ids.values().has("reverse")
+	if key_brake and float(player["speed"]) <= 0.1:
+		rev = true # 鍵盤：煞停後繼續按住就倒車
 	var use_it: bool = item_just_pressed
 	item_just_pressed = false
 	if autopilot:
@@ -961,7 +1200,7 @@ func player_input() -> Array:
 		if force_drift:
 			return [force_drift_dir, true, true, false, false]
 		return [ai_c[0], true, ai_c[2], ai_c[3], false]
-	return [steer, gas, drift, use_it, brake]
+	return [steer, gas, drift, use_it, brake, rev]
 
 func ai_control(r: Dictionary, dt: float) -> Array:
 	var look := (int(r["idx"]) + 14) % n_pts
@@ -970,7 +1209,7 @@ func ai_control(r: Dictionary, dt: float) -> Array:
 	var want := atan2(to.x, to.y)
 	var diff := wrap_angle(want - float(r["heading"]))
 	var steer: float = clamp(diff * 2.2, -1.0, 1.0)
-	var drift: bool = abs(diff) > 0.34 and float(r["speed"]) > 22.0
+	var drift: bool = abs(diff) > 0.40 and float(r["speed"]) > 22.0
 	var use_it := false
 	if str(r["item"]) != "" and float(r["roulette_timer"]) <= 0.0:
 		r["ai_use_cd"] = float(r["ai_use_cd"]) - dt
@@ -1088,6 +1327,16 @@ func update_racer(r: Dictionary, ctrl: Array, dt: float) -> void:
 	var drift_btn: bool = bool(ctrl[2])
 	var use_it: bool = bool(ctrl[3])
 	var brake: bool = bool(ctrl[4]) if ctrl.size() > 4 else false
+	var rev: bool = bool(ctrl[5]) if ctrl.size() > 5 else false
+	# 按鍵轉向改為漸進：輕點微調、按住才打滿
+	var rate := 5.0 if abs(steer) > 0.05 else 8.0
+	if steer * float(r["steer_s"]) < 0.0:
+		rate = 11.0
+	r["steer_s"] = move_toward(float(r["steer_s"]), steer, rate * dt)
+	if r["is_player"]:
+		steer = float(r["steer_s"])
+	r["wall_cd"] = max(0.0, float(r["wall_cd"]) - dt)
+	r["pad_cd"] = max(0.0, float(r["pad_cd"]) - dt)
 
 	if float(r["roulette_timer"]) > 0.0:
 		r["roulette_timer"] = max(0.0, float(r["roulette_timer"]) - dt)
@@ -1103,7 +1352,7 @@ func update_racer(r: Dictionary, ctrl: Array, dt: float) -> void:
 
 	var rcfg: Dictionary = r["cfg"]
 	var diff_mul: float = float(diff_cfg.get("speed_mul", 1.0))
-	var max_spd: float = 34.0 * diff_mul * float(rcfg["spd_mul"])
+	var max_spd: float = BASE_SPEED * diff_mul * float(rcfg["spd_mul"])
 	if not r["is_player"]:
 		max_spd *= float(r["ai_skill"])
 		# Gentle rubber-banding so races stay exciting
@@ -1117,32 +1366,45 @@ func update_racer(r: Dictionary, ctrl: Array, dt: float) -> void:
 		max_spd *= float(r.get("boost_power", 1.22))
 	if float(r["smoke_slow"]) > 0.0:
 		max_spd *= 0.62
+	var lat_now := lateral_of(r["pos"], int(r["idx"]))
+	if abs(lat_now) > ROAD_HALF + CURB_W and float(r["star_timer"]) <= 0.0:
+		max_spd *= 0.74 # 壓到路肩只會變慢，不會卡住
 
 	if not started:
 		r["speed"] = 0.0
 	elif float(r["spin_timer"]) > 0.0:
 		r["spin_timer"] = max(0.0, float(r["spin_timer"]) - dt)
-		r["speed"] = max(0.0, float(r["speed"]) - 18.0 * dt)
+		r["speed"] = move_toward(float(r["speed"]), 0.0, 18.0 * dt)
 	else:
 		var accel: float = 24.0 * float(rcfg["acc_mul"]) * (1.35 if float(r["boost"]) > 0.0 else 1.0)
-		if brake:
-			# 煞車：明顯減速（比放開油門的自然減速 16/s 快很多），最低到 0，不會倒車；與加速同時按下時煞車優先
-			r["speed"] = max(0.0, float(r["speed"]) - BRAKE_DECEL * dt)
+		var sp0 := float(r["speed"])
+		if rev and not gas:
+			# 倒車：前進中先煞停，再往後退
+			r["speed"] = max(0.0, sp0 - BRAKE_DECEL * dt) if sp0 > 0.0 else max(-REVERSE_SPEED, sp0 - 20.0 * dt)
+		elif brake:
+			# 煞車優先於加速
+			r["speed"] = move_toward(sp0, 0.0, BRAKE_DECEL * dt)
 		elif gas:
-			r["speed"] = min(max_spd, float(r["speed"]) + accel * dt)
+			if sp0 < 0.0:
+				r["speed"] = min(0.0, sp0 + BRAKE_DECEL * dt)
+			elif sp0 > max_spd:
+				r["speed"] = max(max_spd, sp0 - 20.0 * dt)
+			else:
+				r["speed"] = min(max_spd, sp0 + accel * dt)
 		else:
-			r["speed"] = max(0.0, float(r["speed"]) - 16.0 * dt)
+			r["speed"] = move_toward(sp0, 0.0, 16.0 * dt)
 
 	var spd: float = float(r["speed"])
 	var hdl: float = float(rcfg["hdl_mul"])
 	if started and float(r["spin_timer"]) <= 0.0:
-		if drift_btn and spd > 16.0:
+		# 要有轉向才會開始甩尾（只按漂移鍵不會突然往左滑）
+		if drift_btn and spd > 16.0 and (r["drift"] or abs(steer) > 0.1):
 			if not r["drift"]:
 				r["drift"] = true
-				r["drift_dir"] = sign(steer) if abs(steer) > 0.1 else 1.0
+				r["drift_dir"] = sign(steer)
 				r["charge"] = 0.0
 			r["charge"] = min(2.6, float(r["charge"]) + dt)
-			var turn: float = (float(r["drift_dir"]) * 1.05 + steer * 0.68) * 1.48 * hdl
+			var turn: float = (float(r["drift_dir"]) * 1.0 + steer * 0.70) * 1.42 * hdl * _stable(r, float(r["drift_dir"]), 0.75)
 			r["heading"] = wrap_angle(float(r["heading"]) + turn * dt)
 			r["vel_ang"] = lerp_angle(float(r["vel_ang"]), float(r["heading"]) - float(r["drift_dir"]) * 0.24, min(1.0, 6.0 * dt))
 		else:
@@ -1159,19 +1421,49 @@ func update_racer(r: Dictionary, ctrl: Array, dt: float) -> void:
 						AudioManager.play_sfx("sfx_boost", 1.0 + clamp(ch * 0.12, 0.0, 0.25))
 				r["drift"] = false
 				r["charge"] = 0.0
-			var turn: float = steer * 1.85 * hdl * clamp(spd / 14.0, 0.2, 1.0)
+			var turn: float = steer * 1.80 * hdl * clamp(abs(spd) / 12.0, 0.0, 1.0) * (-1.0 if spd < 0.0 else _stable(r, steer, 0.38))
 			r["heading"] = wrap_angle(float(r["heading"]) + turn * dt)
 			r["vel_ang"] = lerp_angle(float(r["vel_ang"]), float(r["heading"]), min(1.0, 9.0 * dt))
+
+		if r["is_player"] and spd > 6.0:
+			steer_assist(r, float(ctrl[0]), lat_now, dt)
 
 	var dir := Vector2(sin(float(r["vel_ang"])), cos(float(r["vel_ang"])))
 	r["pos"] = Vector2(r["pos"]) + dir * spd * dt
 
 	var ni := nearest_index(r["pos"], int(r["idx"]))
 	var lat := lateral_of(r["pos"], ni)
-	var limit := ROAD_HALF - 0.55
+	var limit := ROAD_HALF + CURB_W + SHOULDER - 0.9
 	if abs(lat) > limit:
-		r["pos"] = center[ni] + normals[ni] * sign(lat) * limit
-		r["speed"] = float(r["speed"]) * 0.94
+		# 護欄：貼著滑過去並把車頭導回賽道，不再每格狂扣速度
+		r["pos"] = Vector2(r["pos"]) - normals[ni] * (lat - sign(lat) * limit)
+		var ta := atan2(tangents[ni].x, tangents[ni].y)
+		var off := wrap_angle(float(r["vel_ang"]) - ta)
+		if abs(off) > PI / 2.0:
+			ta = wrap_angle(ta + PI)
+			off = wrap_angle(float(r["vel_ang"]) - ta)
+		var impact: float = abs(sin(off))
+		if float(r["wall_cd"]) <= 0.0 and impact > 0.12:
+			r["wall_cd"] = 0.5
+			r["speed"] = float(r["speed"]) * (1.0 - 0.32 * impact)
+			if r["is_player"]:
+				cam_shake = max(cam_shake, 0.25 + impact * 0.5)
+				AudioManager.play_sfx("sfx_hit", 1.5)
+		if float(r["speed"]) > 0.0:
+			r["heading"] = lerp_angle(float(r["heading"]), ta, min(1.0, 5.0 * dt))
+			r["vel_ang"] = lerp_angle(float(r["vel_ang"]), ta, min(1.0, 12.0 * dt))
+	# 加速踏板
+	if float(r["pad_cd"]) <= 0.0 and started and float(r["speed"]) > 3.0:
+		for pad in boost_pads:
+			var di: int = (ni - int(pad["idx"]) + n_pts) % n_pts
+			if di <= 5 and abs(lat - float(pad["lat"])) < 3.0:
+				r["pad_cd"] = 1.2
+				r["boost"] = max(float(r["boost"]), 1.0)
+				r["boost_power"] = 1.30
+				r["speed"] = max(float(r["speed"]), BASE_SPEED * diff_mul)
+				if r["is_player"]:
+					AudioManager.play_sfx("sfx_boost", 1.1)
+				break
 
 	# Lap crossing detection
 	var prev_i: int = int(r["last_idx"])
@@ -1185,6 +1477,7 @@ func update_racer(r: Dictionary, ctrl: Array, dt: float) -> void:
 		if r["is_player"]:
 			if int(r["lap"]) == GameData.LAPS:
 				AudioManager.play_sfx("sfx_lap")
+				AudioManager.bgm_player.pitch_scale = 1.09 # 最後一圈音樂加快
 				show_banner("最後一圈！衝啊！", Color(1.0, 0.78, 0.22), 2.0)
 			elif int(r["lap"]) <= GameData.LAPS:
 				AudioManager.play_sfx("sfx_lap")
@@ -1203,33 +1496,131 @@ func update_racer(r: Dictionary, ctrl: Array, dt: float) -> void:
 
 	update_visual(r, dt)
 
+# 穩定輔助：車頭已經偏離賽道方向很多、還繼續往同一邊打時，減弱轉向；往回修正時加強
+# 避免左右過度修正造成蛇行撞牆（逆向或想掉頭時不干涉）
+func _stable(r: Dictionary, steer: float, free: float) -> float:
+	if not r["is_player"] or abs(steer) < 0.05:
+		return 1.0
+	var j: int = (int(r["idx"]) + 6) % n_pts
+	var e := wrap_angle(float(r["heading"]) - atan2(tangents[j].x, tangents[j].y))
+	if abs(e) > 1.5:
+		return 1.0
+	if e * steer > 0.0:
+		return clamp(1.0 - (abs(e) - free) / 0.40, 0.12, 1.0)
+	return 1.0 + min(0.35, abs(e) * 0.6)
+
+# 駕駛輔助：放開方向時車頭慢慢順著賽道；快壓出路面時往內拉一點
+func steer_assist(r: Dictionary, raw: float, lat: float, dt: float) -> void:
+	if r["drift"]:
+		return
+	var j: int = (int(r["idx"]) + 5) % n_pts
+	var err := wrap_angle(atan2(tangents[j].x, tangents[j].y) - float(r["heading"]))
+	if abs(err) > 1.2:
+		return # 逆向或掉頭時不干涉
+	if abs(raw) < 0.05:
+		r["heading"] = wrap_angle(float(r["heading"]) + clamp(err * 1.5, -0.75, 0.75) * dt)
+	var danger: float = clamp((abs(lat) - ROAD_HALF * 0.62) / (ROAD_HALF * 0.38), 0.0, 1.0)
+	if danger > 0.0:
+		var inward: Vector2 = -normals[int(r["idx"])] * sign(lat)
+		var fwd := Vector2(sin(float(r["heading"])), cos(float(r["heading"])))
+		if fwd.dot(inward) < 0.10:
+			var turn: float = sign(wrap_angle(atan2(inward.x, inward.y) - float(r["heading"])))
+			r["heading"] = wrap_angle(float(r["heading"]) + turn * danger * 1.05 * dt)
+
+func _spring(r: Dictionary, dt: float) -> void:
+	r["squash_v"] = float(r["squash_v"]) + (-float(r["squash"]) * 260.0 - float(r["squash_v"]) * 16.0) * dt
+	r["squash"] = clamp(float(r["squash"]) + float(r["squash_v"]) * dt, -0.16, 0.2)
+
+func animate_kart(r: Dictionary, dt: float) -> void:
+	var kart: Dictionary = r["kart"]
+	var spd := float(r["speed"])
+	var v01: float = clamp(abs(spd) / BASE_SPEED, 0.0, 1.4)
+	var turn: float = wrap_angle(float(r["heading"]) - float(r["prev_head"])) / max(dt, 0.001)
+	r["prev_head"] = r["heading"]
+	var dd: float = float(r["drift_dir"]) if r["drift"] else 0.0
+	# 甩尾起步小跳
+	if r["drift"] and not r["prev_drift"]:
+		r["hop"] = 0.24
+	r["prev_drift"] = r["drift"]
+	var hop_y := 0.0
+	if float(r["hop"]) > 0.0:
+		r["hop"] = max(0.0, float(r["hop"]) - dt)
+		hop_y = sin(float(r["hop"]) / 0.24 * PI) * 0.55
+		if float(r["hop"]) <= 0.0:
+			r["squash_v"] = 3.2
+	_spring(r, dt)
+	# 正值＝左轉；車身往彎內傾、車手被甩向彎外
+	var t01: float = clamp(turn / 1.8, -1.0, 1.0) * min(1.0, v01 * 1.5)
+	r["lean"] = lerp(float(r["lean"]), t01 * 0.075 + dd * 0.05, min(1.0, 9.0 * dt))
+	r["roll"] = lerp(float(r["roll"]), t01 * 0.045 + dd * 0.06, min(1.0, 10.0 * dt))
+	r["yaw"] = lerp(float(r["yaw"]), t01 * 0.28 + dd * 0.38, min(1.0, 9.0 * dt))
+	r["spin"] = fmod(float(r["spin"]) + spd * 1.45 * dt, TAU)
+	var ph := race_time * (13.0 + 12.0 * v01) + float(r["ph"])
+	var rough := 2.4 if abs(lateral_of(r["pos"], int(r["idx"]))) > ROAD_HALF - 0.3 else 1.0
+	var idle := 0.006 if v01 < 0.05 else 0.0
+	var jiggle := sin(ph) * (0.010 * v01 * rough + idle)
+	var sp: MeshInstance3D = kart["sprite"]
+	sp.position.y = hop_y + abs(sin(ph * 0.5 + 0.7)) * 0.05 * v01 * rough
+	var use_drift: bool = r["drift"] and not kart["drift_tex"].is_empty()
+	var info: Dictionary = kart["drift_tex"] if use_drift else kart["rear"]
+	var h: float = kart["h"]
+	if use_drift:
+		h *= info["px"].y / kart["rear"]["px"].y * 0.87
+	sp.scale = Vector3(h / info["ratio"], h, 1.0)
+	var m: ShaderMaterial = kart["mat"]
+	m.set_shader_parameter("tex", info["tex"])
+	m.set_shader_parameter("rect", info["rect"])
+	m.set_shader_parameter("wheels", 0.0 if use_drift else 1.0)
+	m.set_shader_parameter("flip", 1.0 if use_drift and dd > 0.0 else 0.0)
+	m.set_shader_parameter("spin", r["spin"])
+	m.set_shader_parameter("lean", 0.0 if use_drift else r["lean"])
+	m.set_shader_parameter("roll", r["roll"])
+	m.set_shader_parameter("yaw", 0.0 if use_drift else r["yaw"])
+	m.set_shader_parameter("bob", jiggle * 1.6)
+	m.set_shader_parameter("squash", float(r["squash"]) + jiggle)
+	# 打滑：整台車左右甩
+	if float(r["spin_timer"]) > 0.0:
+		m.set_shader_parameter("yaw", sin(race_time * 16.0) * 0.9)
+		m.set_shader_parameter("roll", sin(race_time * 16.0) * 0.12)
+	kart["rig"].rotation.y = float(r["heading"])
+	# 氮氣火焰
+	var on: bool = float(r["boost"]) > 0.0 and spd > 4.0
+	for fl in kart["flames"]:
+		fl.visible = on
+		if on:
+			var k := randf_range(0.75, 1.25) * float(r.get("boost_power", 1.2)) / 1.25
+			fl.scale = Vector3(1.0, k, 1.0)
+	# 火花分三段：藍→橘→紫
+	var ch := float(r["charge"])
+	var tier := Color(0.45, 0.80, 1.0) if ch < 1.0 else (Color(1.0, 0.60, 0.15) if ch < 1.8 else Color(0.95, 0.40, 1.0))
+	for cp in kart["sparks"]:
+		cp.emitting = r["drift"] and ch > 0.45 and hop_y <= 0.0
+		cp.color = tier
+	# 胎痕
+	if r["drift"] and hop_y <= 0.0:
+		r["skid_d"] = float(r["skid_d"]) + spd * dt
+		if float(r["skid_d"]) > 1.0:
+			r["skid_d"] = 0.0
+			var hd := float(r["heading"])
+			var side := Vector2(cos(hd), -sin(hd))
+			var bk := Vector2(sin(hd), cos(hd)) * -0.8
+			for sx in [-1.35, 1.35]:
+				var p: Vector2 = Vector2(r["pos"]) + bk + side * sx
+				skid_mm.set_instance_transform(skid_i, Transform3D(Basis(Vector3.UP, float(r["vel_ang"])), Vector3(p.x, height_at(p, int(r["idx"])) + 0.045, p.y)))
+				skid_i = (skid_i + 1) % skid_mm.instance_count
+
 func update_visual(r: Dictionary, dt: float) -> void:
+	animate_kart(r, dt)
 	var y := height_at(r["pos"], int(r["idx"]))
 	var kart: Dictionary = r["kart"]
 	var root: Node3D = kart["root"]
 	root.position = Vector3(r["pos"].x, y, r["pos"].y)
-	var sp: Sprite3D = kart["sprite"]
-	if r["id"] == "fox":
-		if r["drift"]:
-			sp.texture = tex["kart_fox_drift"]
-			sp.flip_h = float(r["drift_dir"]) < 0.0
-		else:
-			sp.texture = tex["kart_fox_rear"]
-			sp.flip_h = false
-		sp.pixel_size = float(kart["h"]) / float(sp.texture.get_height())
-	else:
-		sp.flip_h = r["drift"] and float(r["drift_dir"]) < 0.0
-
+	var tint := Color.WHITE
 	if float(r["spin_timer"]) > 0.0:
-		sp.offset.x = sin(race_time * 32.0) * 18.0
-		sp.modulate = Color(1.0, 0.72, 0.72)
+		tint = Color(1.0, 0.72, 0.72)
 	elif float(r["star_timer"]) > 0.0:
-		sp.offset.x = 0.0
-		var hue := fmod(race_time * 2.5, 1.0)
-		sp.modulate = Color.from_hsv(hue, 0.25, 1.15)
-	else:
-		sp.offset.x = 0.0
-		sp.modulate = Color.WHITE
+		tint = Color.from_hsv(fmod(race_time * 2.5, 1.0), 0.25, 1.15)
+	kart["mat"].set_shader_parameter("tint", Vector4(tint.r, tint.g, tint.b, 1.0))
 
 	var bubble: MeshInstance3D = kart["bubble"]
 	bubble.visible = float(r["shield_timer"]) > 0.0
@@ -1244,11 +1635,11 @@ func update_visual(r: Dictionary, dt: float) -> void:
 	if started and (r["drift"] or float(r["boost"]) > 0.0):
 		r["puff_t"] = float(r["puff_t"]) - dt
 		if float(r["puff_t"]) <= 0.0:
-			r["puff_t"] = 0.045 if r["is_player"] else 0.09
+			r["puff_t"] = 0.06 if r["is_player"] else 0.09
 			var back := -Vector2(sin(float(r["heading"])), cos(float(r["heading"])))
 			var side_v := Vector2(-back.y, back.x)
-			for w_s in [-0.75, 0.75]:
-				var wp: Vector2 = Vector2(r["pos"]) + back * 1.7 + side_v * w_s
+			for w_s in [-1.35, 1.35]:
+				var wp: Vector2 = Vector2(r["pos"]) + back * 0.7 + side_v * w_s
 				var lv: float = float(r["charge"]) if r["drift"] else 2.2
 				spawn_puff(wp, y + 0.35, lv, r["is_player"], Vector3(back.x * 2.0, 1.3, back.y * 2.0))
 
@@ -1263,12 +1654,8 @@ func spawn_puff(p: Vector2, y: float, level: float, is_player: bool, vel: Vector
 		world.add_child(sp)
 	sp.position = Vector3(p.x, y, p.y)
 	var col := Color(0.98, 0.98, 1.0, 0.90)
-	if level >= 1.8:
-		col = Color(0.98, 0.62, 1.0, 0.92)
-	elif level >= 1.0:
-		col = Color(1.0, 0.78, 0.42, 0.92)
 	sp.modulate = col
-	var sc := 1.15 if is_player else 0.85
+	var sc := 0.42 if is_player else 0.5
 	sp.scale = Vector3(sc, sc, sc)
 	puffs.append({"node": sp, "vel": vel, "life": 0.58, "max_life": 0.58, "base_sc": sc})
 
@@ -1287,7 +1674,7 @@ func update_puffs(dt: float) -> void:
 			var frac: float = float(pf["life"]) / float(pf["max_life"])
 			var sc: float = float(pf["base_sc"]) * (1.0 + (1.0 - frac) * 1.4)
 			sp.scale = Vector3(sc, sc, sc)
-			sp.modulate.a = frac * 0.88
+			sp.modulate.a = frac * 0.5
 		i -= 1
 
 func collide() -> void:
@@ -1297,11 +1684,11 @@ func collide() -> void:
 			var b: Dictionary = racers[j]
 			var d := Vector2(b["pos"]) - Vector2(a["pos"])
 			var dist := d.length()
-			if dist > 0.001 and dist < 2.25:
+			if dist > 0.001 and dist < 2.8:
 				if a["ctl"] == "remote" or b["ctl"] == "remote":
 					collide_remote(a, b, d, dist)
 					continue
-				var push := d.normalized() * (2.25 - dist) * 0.5
+				var push := d.normalized() * (2.8 - dist) * 0.5
 				if float(a["star_timer"]) > 0.0 and float(b["star_timer"]) <= 0.0:
 					hit_racer(b)
 					b["pos"] = Vector2(b["pos"]) + push * 2.5
@@ -1319,7 +1706,7 @@ func collide_remote(a: Dictionary, b: Dictionary, d: Vector2, dist: float) -> vo
 	var mine: Dictionary = b if a["ctl"] == "remote" else a
 	var other: Dictionary = a if a["ctl"] == "remote" else b
 	var away := d.normalized() if mine == b else -d.normalized()
-	var amt := (2.25 - dist) * 0.5
+	var amt := (2.8 - dist) * 0.5
 	if float(other["star_timer"]) > 0.0 and float(mine["star_timer"]) <= 0.0:
 		hit_racer(mine)
 		amt *= 2.5
@@ -1403,28 +1790,51 @@ func update_items(dt: float) -> void:
 
 func update_camera(dt: float, snap := false) -> void:
 	var p: Dictionary = player
+	var boosting: bool = float(p["boost"]) > 0.0
+	var v01: float = clamp(abs(float(p["speed"])) / BASE_SPEED, 0.0, 1.35)
 	var want_yaw: float = float(p["heading"])
 	if p["drift"]:
-		want_yaw = lerp_angle(float(p["vel_ang"]), float(p["heading"]), 0.40)
-	cam_yaw = want_yaw if snap else lerp_angle(cam_yaw, want_yaw, min(1.0, 4.5 * dt))
+		want_yaw = lerp_angle(float(p["vel_ang"]), float(p["heading"]), 0.30)
+	# 鏡頭略慢於車頭：轉彎時看得到車身甩出去
+	cam_yaw = want_yaw if snap else lerp_angle(cam_yaw, want_yaw, min(1.0, 5.2 * dt))
 	var fwd := Vector3(sin(cam_yaw), 0, cos(cam_yaw))
 	var right := Vector3(-cos(cam_yaw), 0, sin(cam_yaw))
 	var py := height_at(p["pos"], int(p["idx"]))
 	var target := Vector3(p["pos"].x, py, p["pos"].y)
-	var speed_pull: float = clamp(float(p["speed"]) / 30.0, 0.0, 1.2)
-	var want_side: float = (-1.10 * float(p["drift_dir"])) if p["drift"] else 0.0
-	cam_side = want_side if snap else lerp(cam_side, want_side, min(1.0, 3.8 * dt))
-	var desired := target - fwd * (6.2 + speed_pull * 0.45) + right * cam_side + Vector3(0, 3.55, 0)
-	cam_pos = desired if snap else cam_pos.lerp(desired, min(1.0, 10.0 * dt))
-	cam.global_position = cam_pos
-	var look_idx: int = (int(p["idx"]) + 24) % n_pts
-	var look_y: float = lerp(py, elev[look_idx], 0.58) + 1.15
-	var look := target + fwd * 22.0 + right * (cam_side * 0.20)
+	var want_side: float = (-1.25 * float(p["drift_dir"])) if p["drift"] else 0.0
+	cam_side = want_side if snap else lerp(cam_side, want_side, min(1.0, 4.5 * dt))
+	# 越快鏡頭越低、越遠、視野越廣
+	var want_fov := 57.0 + v01 * 8.0 + (9.0 if boosting else 0.0)
+	cam_fov = want_fov if snap else lerp(cam_fov, want_fov, min(1.0, (6.0 if boosting else 2.6) * dt))
+	var back := 4.75 + v01 * 0.25 + (0.45 if boosting else 0.0)
+	var desired := target - fwd * back + right * cam_side + Vector3(0, 2.95 - v01 * 0.25, 0)
+	# 水平位置緊跟，高度稍微延遲，過坡才有起伏
+	cam_pos.x = desired.x; cam_pos.z = desired.z
+	cam_pos.y = desired.y if snap else lerp(cam_pos.y, desired.y, min(1.0, 9.0 * dt))
+	var on_edge: bool = abs(lateral_of(p["pos"], int(p["idx"]))) > ROAD_HALF - 0.3 and v01 > 0.2
+	cam_shake = max(0.0, cam_shake - dt * 1.6)
+	var amp := cam_shake * 0.35 + (0.035 if on_edge else 0.0) + (0.022 if boosting else 0.0) + v01 * 0.006
+	var jit := Vector3(sin(race_time * 61.0), sin(race_time * 73.0 + 1.0), 0) * amp
+	cam.global_position = cam_pos + right * jit.x + Vector3(0, jit.y, 0)
+	var look_idx: int = (int(p["idx"]) + 16) % n_pts
+	var look_y: float = lerp(py, elev[look_idx], 0.55) + 1.25
+	var look := target + fwd * 16.0 + right * (cam_side * 0.25)
 	look.y = look_y
 	cam.look_at(look, Vector3.UP)
-	cam.fov = 56.0 + (5.5 if float(p["boost"]) > 0.0 else 0.0)
+	cam.rotate_object_local(Vector3.FORWARD, -float(p["roll"]) * 0.55)
+	cam.fov = cam_fov
+	if speed_lines:
+		var k: float = clamp((v01 - 0.72) * 0.75, 0.0, 0.32) + (0.6 if boosting else 0.0)
+		var cur: float = speed_lines.get_meta("k", 0.0)
+		cur = lerp(cur, k, min(1.0, 7.0 * dt))
+		speed_lines.set_meta("k", cur)
+		speed_lines.visible = cur > 0.02
+		speed_lines.material.set_shader_parameter("k", cur)
 	if backdrop:
 		backdrop.position = Vector3(cam.global_position.x, cam.global_position.y - 16.0, cam.global_position.z)
+
+func _exit_tree() -> void:
+	AudioManager.stop_drive_sound()
 
 func _physics_process(dt: float) -> void:
 	if paused and not online:
@@ -1708,6 +2118,33 @@ func build_hud() -> void:
 	hud = CanvasLayer.new()
 	add_child(hud)
 
+	# 高速集中線（放在所有介面下層）
+	speed_lines = ColorRect.new()
+	speed_lines.set_anchors_and_offsets_preset(Control.PRESET_FULL_RECT)
+	speed_lines.mouse_filter = Control.MOUSE_FILTER_IGNORE
+	var slm := ShaderMaterial.new(); var sls := Shader.new()
+	sls.code = """
+shader_type canvas_item;
+uniform float k = 0.0;
+float h(float n) { return fract(sin(n * 91.7) * 43758.5); }
+void fragment() {
+	vec2 p = (UV - vec2(0.5, 0.46)) * vec2(1.75, 1.0);
+	float a = atan(p.y, p.x) * 22.0;
+	float c = floor(a), f = abs(fract(a) - 0.5) * 2.0;
+	float t = floor(TIME * 20.0);
+	float on = step(0.62, h(c + t * 7.0));
+	float r = length(p);
+	float start = 0.50 + 0.26 * h(c * 3.1 + t);
+	COLOR = vec4(1.0, 1.0, 1.0, on * (1.0 - smoothstep(0.1, 0.75, f)) * smoothstep(start, start + 0.32, r) * k);
+}
+"""
+	slm.shader = sls; speed_lines.material = slm; speed_lines.visible = false
+	hud.add_child(speed_lines)
+	lbl_speed = mk_label(34, Vector2.ZERO, Color.WHITE)
+	lbl_speed.horizontal_alignment = HORIZONTAL_ALIGNMENT_CENTER
+	lbl_speed.size = Vector2(300, 50)
+	hud.add_child(lbl_speed)
+
 	lbl_pos = mk_label(44, Vector2(26, 14), Color.WHITE)
 	hud.add_child(lbl_pos)
 
@@ -1823,6 +2260,7 @@ func build_hud() -> void:
 
 func _toggle_pause() -> void:
 	paused = not paused
+	AudioManager.stop_drive_sound()
 	pause_panel.visible = paused
 	AudioManager.play_sfx("sfx_click")
 
@@ -1844,6 +2282,10 @@ func update_hud() -> void:
 	lbl_time.text = "時間 " + GameData.fmt_time(float(player["finish_time"]) if player["finished"] else race_time)
 	lbl_lap.position = Vector2(vs.x - 210, 14)
 	lbl_time.position = Vector2(vs.x - 210, 52)
+	var kmh := int(round(abs(float(player["speed"])) * 4.2))
+	lbl_speed.text = ("倒車 %d" if float(player["speed"]) < -0.5 else "%d km/h") % kmh
+	lbl_speed.position = Vector2(vs.x * 0.5 - 150.0 - 205.0 * min(vs.x / 1280.0, vs.y / 720.0), vs.y - 48.0 * min(vs.x / 1280.0, vs.y / 720.0) - 14.0)
+	lbl_speed.add_theme_color_override("font_color", Color(1.0, 0.80, 0.25) if float(player["boost"]) > 0.0 else Color.WHITE)
 
 	lbl_count.add_theme_font_size_override("font_size", 46 if waiting_go else 92)
 	if waiting_go:
@@ -1903,6 +2345,8 @@ func button_at(p: Vector2) -> String:
 	if p.distance_to(b_item) < 54 * s: return "item"
 	# 煞車踏板 100x70（外加少量觸控緩衝）
 	if abs(p.x - b_brake.x) < 54 * s and abs(p.y - b_brake.y) < 39 * s: return "brake"
+	var b_rev := Vector2(vs.x - 318 * s, vs.y - 188 * s)
+	if abs(p.x - b_rev.x) < 54 * s and abs(p.y - b_rev.y) < 39 * s: return "reverse"
 	return ""
 
 func _input(event: InputEvent) -> void:
@@ -1913,6 +2357,7 @@ func _input(event: InputEvent) -> void:
 		if k == KEY_UP or k == KEY_W: key_gas = event.pressed
 		if k == KEY_SHIFT or k == KEY_Z: key_drift = event.pressed
 		if k == KEY_DOWN or k == KEY_S: key_brake = event.pressed
+		if k == KEY_R: key_reverse = event.pressed
 		if (k == KEY_SPACE or k == KEY_E or k == KEY_X) and event.pressed and not event.echo:
 			item_just_pressed = true
 		if k == KEY_ESCAPE and event.pressed and not event.echo:
@@ -1951,6 +2396,8 @@ class TouchControls extends Control:
 	const GAS_TEX_ON := preload("res://assets/ui/btn_gas_on.png")
 	const BRAKE_TEX := preload("res://assets/ui/btn_brake.png")
 	const BRAKE_TEX_ON := preload("res://assets/ui/btn_brake_on.png")
+	const REV_TEX := preload("res://assets/ui/btn_reverse.png")
+	const REV_TEX_ON := preload("res://assets/ui/btn_reverse_on.png")
 	const DRIFT_TEX := preload("res://assets/ui/btn_drift.png")
 	const DRIFT_TEX_ON := preload("res://assets/ui/btn_drift_on.png")
 	const ITEM_TEX := preload("res://assets/ui/btn_item.png")
@@ -1998,6 +2445,10 @@ class TouchControls extends Control:
 		# 煞車踏板：橫式圓角踏板＋黃色向下雙箭頭
 		var brake_on: bool = active.has("brake") or m.key_brake
 		_draw_btn(BRAKE_TEX_ON if brake_on else BRAKE_TEX, b_brake, BRAKE_INFO, s)
+
+		# 倒車踏板
+		var rev_on: bool = active.has("reverse") or m.key_reverse
+		_draw_btn(REV_TEX_ON if rev_on else REV_TEX, Vector2(vs.x - 318 * s, vs.y - 188 * s), BRAKE_INFO, s)
 
 		# 漂移鍵：圓鈕＋黃色彎曲甩尾箭頭
 		var drift_on: bool = active.has("drift") or m.key_drift

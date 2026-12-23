@@ -36,3 +36,10 @@ textures/vram_compression/import_etc2_astc=true
 textures/default_filters/use_nearest_mipmap_filter=false
 ; 無執行緒網頁版在物件超過此數時會整片空白（Godot 4.3），預設 1000，糖果鎮有 1092
 limits/spatial_indexer/threaded_cull_minimum_instances=65536
+
+[importer_defaults]
+
+; 3D 路面沒有 mipmap 會閃爍、看起來像靜止貼圖
+texture={
+"mipmaps/generate": true
+}

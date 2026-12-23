@@ -137,7 +137,7 @@ func _build_title() -> void:
 	var vbox := VBoxContainer.new()
 	vbox.set_anchors_and_offsets_preset(Control.PRESET_FULL_RECT)
 	vbox.alignment = BoxContainer.ALIGNMENT_CENTER
-	vbox.add_theme_constant_override("separation", 18)
+	vbox.add_theme_constant_override("separation", 34)
 	root_layer.add_child(vbox)
 
 	# Title badge
@@ -152,41 +152,19 @@ func _build_title() -> void:
 	bv.add_theme_constant_override("separation", 4)
 	badge.add_child(bv)
 
-	var title := mk_lbl("渦輪嘉年華", 72, Color(0.94, 0.32, 0.38), true, true)
+	var title := mk_lbl("渦輪嘉年華", 104, Color(0.94, 0.32, 0.38), true, true)
 	title.horizontal_alignment = HORIZONTAL_ALIGNMENT_CENTER
 	bv.add_child(title)
 
-	var sub := mk_lbl("TURBO CARNIVAL · 原創 3D 微縮黏土卡丁車競速", 22, Color(0.36, 0.24, 0.32), true)
+	var sub := mk_lbl("TURBO CARNIVAL · 原創 3D 微縮黏土卡丁車競速", 26, Color(0.36, 0.24, 0.32), true)
 	sub.horizontal_alignment = HORIZONTAL_ALIGNMENT_CENTER
 	bv.add_child(sub)
-
-	# Showcase row of all 8 clay racers
-	var rrow := HBoxContainer.new()
-	rrow.alignment = BoxContainer.ALIGNMENT_CENTER
-	rrow.add_theme_constant_override("separation", 10)
-	vbox.add_child(rrow)
-	for r in GameData.RACERS:
-		var card := PanelContainer.new()
-		card.custom_minimum_size = Vector2(108, 118)
-		card.add_theme_stylebox_override("panel", mk_style(Color(1.0, 0.98, 0.94, 0.92), r["color"], 18, 3, 4))
-		rrow.add_child(card)
-		var cv := VBoxContainer.new(); cv.alignment = BoxContainer.ALIGNMENT_CENTER
-		card.add_child(cv)
-		var tr := TextureRect.new()
-		tr.texture = portraits[r["id"]]
-		tr.custom_minimum_size = Vector2(78, 78)
-		tr.expand_mode = TextureRect.EXPAND_IGNORE_SIZE
-		tr.stretch_mode = TextureRect.STRETCH_KEEP_ASPECT_CENTERED
-		cv.add_child(tr)
-		var nl := mk_lbl(r["name"], 13, Color(0.26, 0.18, 0.24), true)
-		nl.horizontal_alignment = HORIZONTAL_ALIGNMENT_CENTER
-		cv.add_child(nl)
 
 	# Start CTA
 	var cta_wrap := CenterContainer.new()
 	vbox.add_child(cta_wrap)
-	var btn_go := mk_btn("  開始遊戲  ", Color(0.95, 0.38, 0.26), Color.WHITE, 34, 28)
-	btn_go.custom_minimum_size = Vector2(310, 74)
+	var btn_go := mk_btn("  開始遊戲  ", Color(0.95, 0.38, 0.26), Color.WHITE, 42, 32)
+	btn_go.custom_minimum_size = Vector2(380, 92)
 	btn_go.pressed.connect(func(): show_screen("mode"))
 	cta_wrap.add_child(btn_go)
 
