@@ -11,7 +11,7 @@ const MIN_TURN_RADIUS := 22.0
 const KART_SHADER := preload("res://scripts/kart_sprite.gdshader")
 const KART_RECTS := {"kart_fox_rear": Rect2(4, 4, 697, 700), "kart_fox_drift": Rect2(4, 4, 962, 881), "kart_penguin_rear": Rect2(26, 4, 541, 818), "kart_robot_rear": Rect2(38, 6, 495, 724), "kart_bear_rear": Rect2(5, 5, 527, 689), "kart_cat_rear": Rect2(12, 4, 489, 673), "kart_frog_rear": Rect2(5, 5, 687, 692), "kart_rabbit_rear": Rect2(11, 5, 621, 810), "kart_owl_rear": Rect2(19, 9, 538, 781)}
 # 後輪上緣位置（車手圖高度比例）
-const VIEW_SCALE := 1.10 # 多角度圖的車身比例校正
+const VIEW_WIDTH := 3.8 # 多角度圖以斜後視角的車寬為準，八台車大小才一致
 const WHEEL_TOP := {"fox": 0.62, "penguin": 0.77, "robot": 0.74, "bear": 0.72, "cat": 0.73, "frog": 0.65, "rabbit": 0.73, "owl": 0.74}
 const BRAKE_DECEL := 52.0 # 煞車減速度（放開油門的自然減速為 16.0）
 const CURB_W := 1.35
@@ -1605,7 +1605,7 @@ func animate_kart(r: Dictionary, dt: float) -> void:
 	var side_view := view > 0
 	if side_view:
 		info = kart["views"][view]
-		h *= VIEW_SCALE
+		h = VIEW_WIDTH * float(kart["views"][1]["ratio"])
 	sp.scale = Vector3(h / info["ratio"], h, 1.0)
 	var m: ShaderMaterial = kart["mat"]
 	m.set_shader_parameter("tex", info["tex"])
